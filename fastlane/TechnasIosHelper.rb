@@ -304,6 +304,41 @@ module TechnasIosHelper
     end
   end
 
+  # 🔴 04/11/2026 — un seul profil par nom sur le Mac : celui que match vient
+  # d'installer. L'UUID posé dans `export_options` (3948ad5, 28/10) ne survit
+  # pas à gym : `Gym::CodeSigningMapping#merge_profile_mapping` le remplace par
+  # le profil du projet Xcode, dont le NOM contient « AppStore » (cas 3.1), et
+  # l'export choisit encore le profil par son nom. Le Mac garde ceux des
+  # rotations passées, faits pour d'autres certificats de distribution (le
+  # compte en a trois du même nom) : exportArchive en prenait un — « Provisioning
+  # profile "match AppStore fr.technas.auria.ImageNotification" doesn't include
+  # signing certificate » (BeautyGo, Auria, run 41615463827, 03/11/2026). Les
+  # homonymes partent ; match les réinstalle s'il en a de nouveau besoin.
+  def technas_retirer_les_profils_homonymes(identifiants, type: "appstore")
+    gardes = identifiants.map { |id| [ENV["sigh_#{id}_#{type}_profile-name"], ENV["sigh_#{id}_#{type}"]] }
+                         .reject { |nom, uuid| nom.to_s.empty? || uuid.to_s.empty? }
+                         .to_h
+    return if gardes.empty?
+
+    [
+      File.expand_path("~/Library/Developer/Xcode/UserData/Provisioning Profiles"),
+      File.expand_path("~/Library/MobileDevice/Provisioning Profiles")
+    ].each do |dossier|
+      Dir.glob(File.join(dossier, "*.mobileprovision")).each do |chemin|
+        profil = begin
+          FastlaneCore::ProvisioningProfile.parse(chemin)
+        rescue StandardError
+          next # illisible : pas à nous d'en juger
+        end
+        garde = gardes[profil["Name"]]
+        next if garde.nil? || profil["UUID"] == garde
+
+        File.delete(chemin)
+        FastlaneCore::UI.important("Profil homonyme retiré : « #{profil['Name']} » #{profil['UUID']} (gardé : #{garde})")
+      end
+    end
+  end
+
   # Contrôle l'Info.plist de l'app ARCHIVÉE (pas celui des sources) : c'est ce
   # binaire-là qu'Apple lance. Échoue si le SDK >= 27 et que le cycle de vie
   # UIScene manque — voir scripts/check_ios_uiscene.sh pour le pourquoi.
@@ -379,6 +414,7 @@ module TechnasIosHelper
       git_url: ENV["MATCH_GIT_URL"],
       app_identifier: all_identifiers
     )
+    technas_retirer_les_profils_homonymes(all_identifiers)
 
     team_id = ENV["sigh_#{app_identifier}_appstore_team-id"]
     keychain_path = "#{ENV['HOME']}/Library/Keychains/fastlane_tmp_keychain-db"
