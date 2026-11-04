@@ -17,7 +17,9 @@
 
 require 'base64'
 require 'json'
+require 'net/http'
 require 'openssl'
+require 'uri'
 
 module TechnasIosHelper
   def technas_update_version(extra_plists: [])
@@ -138,26 +140,120 @@ module TechnasIosHelper
 
     FastlaneCore::UI.message("Soumission de la version #{version}")
 
-    deliver(
-      api_key: api_key,
-      app_identifier: app_identifier,
-      app_version: version,
-      metadata_path: metadata,
-      skip_binary_upload: true,
-      skip_screenshots: true,
-      overwrite_screenshots: false,
-      force: true,
-      submit_for_review: true,
-      automatic_release: publier_automatiquement,
-      precheck_include_in_app_purchases: false,
-      submission_information: {
-        export_compliance_uses_encryption: false,
-        add_id_info_uses_idfa: true,
-        add_id_info_serves_ads: true,
-        add_id_info_tracks_install: false,
-        add_id_info_tracks_action: false,
-        add_id_info_limits_tracking: true
-      }
+    refusee = begin
+      technas_soumission_refusee(app_identifier)
+    rescue StandardError => e
+      # Lecture impossible : la soumission se passe comme avant cette reprise.
+      FastlaneCore::UI.important("Soumission refusée : lecture impossible (#{e.message}).")
+      nil
+    end
+    if refusee
+      FastlaneCore::UI.important(
+        "Soumission refusée encore ouverte (#{refusee['id']}) : elle sera renvoyée avec le nouveau build."
+      )
+    end
+
+    begin
+      deliver(
+        api_key: api_key,
+        app_identifier: app_identifier,
+        app_version: version,
+        metadata_path: metadata,
+        skip_binary_upload: true,
+        skip_screenshots: true,
+        overwrite_screenshots: false,
+        force: true,
+        submit_for_review: true,
+        automatic_release: publier_automatiquement,
+        precheck_include_in_app_purchases: false,
+        submission_information: {
+          export_compliance_uses_encryption: false,
+          add_id_info_uses_idfa: true,
+          add_id_info_serves_ads: true,
+          add_id_info_tracks_install: false,
+          add_id_info_tracks_action: false,
+          add_id_info_limits_tracking: true
+        }
+      )
+    rescue StandardError => e
+      raise unless refusee && e.message.include?(SOUMISSION_DEJA_OUVERTE)
+
+      technas_renvoyer_la_soumission_refusee!(refusee, version: version)
+    end
+  end
+
+  # 🔴 04/11/2026 — après un refus, la soumission refusée reste OUVERTE chez
+  # Apple (`UNRESOLVED_ISSUES`), et `deliver` ne sait qu'en créer une neuve :
+  # « Cannot submit for review - A review submission is already in progress »
+  # (Auria 1.7.117, run 41813765287). Il lève ce refus en DERNIER
+  # (`Deliver::SubmitForReview#create_review_submission`) : le build est déjà
+  # posé sur la version, l'export et les déclarations publicitaires aussi. On
+  # renvoie alors LA soumission refusée, comme « Renvoyer » dans App Store
+  # Connect : ses éléments refusés marqués résolus, puis `submitted: true`.
+  # Elle garde ses autres éléments (achats, groupes d'abonnements) et le fil de
+  # réponse à Apple.
+  SOUMISSION_DEJA_OUVERTE = "A review submission is already in progress".freeze
+
+  # Un appel à l'API App Store Connect, avec la clé de la lane. Rend le JSON ;
+  # une réponse en erreur arrête la lane.
+  def technas_asc(methode, chemin, corps = nil)
+    require "spaceship"
+    @technas_jeton_asc ||= Spaceship::ConnectAPI::Token.create(
+      key_id: ENV["APP_STORE_API_KEY_ID"],
+      issuer_id: ENV["APP_STORE_ISSUER_ID"],
+      filepath: ENV["APP_STORE_KEY_FILEPATH"]
+    )
+    uri = URI("https://api.appstoreconnect.apple.com#{chemin}")
+    requete = { get: Net::HTTP::Get, patch: Net::HTTP::Patch }.fetch(methode).new(uri)
+    requete["Authorization"] = "Bearer #{@technas_jeton_asc.text}"
+    if corps
+      requete["Content-Type"] = "application/json"
+      requete.body = JSON.generate(corps)
+    end
+    reponse = Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |http| http.request(requete) }
+    unless reponse.is_a?(Net::HTTPSuccess)
+      FastlaneCore::UI.user_error!(
+        "App Store Connect #{methode.to_s.upcase} #{uri.path} : #{reponse.code} #{reponse.body.to_s[0, 300]}"
+      )
+    end
+    JSON.parse(reponse.body)
+  end
+
+  # La soumission iOS refusée et encore ouverte de l'app, ou nil.
+  def technas_soumission_refusee(app_identifier)
+    app = technas_asc(:get, "/v1/apps?" + URI.encode_www_form("filter[bundleId]" => app_identifier))["data"]
+          .find { |a| a.dig("attributes", "bundleId") == app_identifier }
+    return nil unless app
+
+    technas_asc(:get, "/v1/reviewSubmissions?" + URI.encode_www_form(
+      "filter[app]" => app["id"], "filter[platform]" => "IOS", "filter[state]" => "UNRESOLVED_ISSUES"
+    ))["data"].first
+  end
+
+  def technas_renvoyer_la_soumission_refusee!(soumission, version:)
+    id = soumission["id"]
+    elements = technas_asc(:get, "/v1/reviewSubmissions/#{id}/items?" +
+                                 URI.encode_www_form("limit" => 200, "include" => "appStoreVersion"))
+    versions = (elements["included"] || []).select { |i| i["type"] == "appStoreVersions" }
+    la_version = versions.find { |v| v.dig("attributes", "versionString") == version }
+    unless la_version
+      FastlaneCore::UI.user_error!(
+        "La soumission refusée #{id} ne porte pas la version #{version} " \
+        "(#{versions.map { |v| v.dig('attributes', 'versionString') }.join(', ')}) : on ne la renvoie pas à l'aveugle."
+      )
+    end
+    build = technas_asc(:get, "/v1/appStoreVersions/#{la_version['id']}/build").dig("data", "attributes", "version")
+
+    refuses = elements["data"].select { |e| e.dig("attributes", "state") == "REJECTED" }
+    refuses.each do |e|
+      technas_asc(:patch, "/v1/reviewSubmissionItems/#{e['id']}",
+                  { data: { type: "reviewSubmissionItems", id: e["id"], attributes: { resolved: true } } })
+    end
+    etat = technas_asc(:patch, "/v1/reviewSubmissions/#{id}",
+                       { data: { type: "reviewSubmissions", id: id, attributes: { submitted: true } } })
+    FastlaneCore::UI.message(
+      "Soumission #{id} renvoyée : #{version} (build #{build}), #{refuses.size} élément(s) refusé(s) " \
+      "marqué(s) résolu(s), état #{etat.dig('data', 'attributes', 'state')}."
     )
   end
 
