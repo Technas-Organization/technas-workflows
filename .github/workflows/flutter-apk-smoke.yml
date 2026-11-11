@@ -102,6 +102,14 @@ on:
         description: "Ref of technas-workflows to check out for the shared Dockerfile (default: main)."
         type: string
         default: main
+      timeout_minutes:
+        description: >-
+          Durée maximale du job apk-debug, en minutes (défaut : 360, celui de GitHub).
+          Un job qui appelle ce workflow ne peut pas poser `timeout-minutes` lui-même :
+          c'est ici. Le 10-11/11/2026 un smoke pendu (BeautyGo, app pro) a gardé un
+          runner ARC 6 h, quatre fois de suite, les autres builds en file derrière.
+        type: number
+        default: 360
     secrets:
       PACKAGES_PAT:
         required: false
@@ -112,6 +120,7 @@ permissions:
 jobs:
   apk-debug:
     runs-on: ${{ fromJSON(inputs.android_runner) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
     env:
       MOBILE_BUILDER_IMAGE: technas-mobile-builder:ci
     steps:
