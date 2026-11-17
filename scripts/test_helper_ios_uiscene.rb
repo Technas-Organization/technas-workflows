@@ -88,7 +88,8 @@ cas.call('SDK 26.5 sans scène → continue (toléré)', sdk: 'iphoneos26.5', sc
 cas.call('archive introuvable → arrêt (rien ne prouve le binaire)', sdk: 'iphoneos27.0', scene: true, bloque: true, sans_archive: true)
 
 # Et l'appel est bien SUR LE CHEMIN : après build_app, avant la sortie
-# anticipée de build_only et avant upload_to_testflight. Une méthode correcte
+# anticipée de build_only et avant l'envoi sur TestFlight (borné depuis le
+# 17/11/2026 : technas_envoyer_sur_testflight). Une méthode correcte
 # que personne n'appelle ne bloque rien.
 source = File.read(File.expand_path('../fastlane/TechnasIosHelper.rb', __dir__), encoding: 'UTF-8')
 corps = source[/def technas_release_ios\b.*?\n  ensure\n/m].to_s
@@ -96,7 +97,7 @@ code = corps.lines.reject { |l| l.strip.start_with?('#') }.join
 i_build = code.index('build_app(')
 i_ctrl = code.index('technas_verifier_cycle_de_vie_scene!')
 i_skip = code.index('unless upload')
-i_up = code.index('upload_to_testflight(')
+i_up = code.index('technas_envoyer_sur_testflight(')
 if [i_build, i_ctrl, i_skip, i_up].all? && i_build < i_ctrl && i_ctrl < i_skip && i_ctrl < i_up
   puts '  ok  technas_release_ios contrôle l\'archive entre build_app et la publication'
 else

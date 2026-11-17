@@ -465,6 +465,113 @@ module TechnasIosHelper
     end
   end
 
+  # Coupure d'une tentative d'envoi pendue. Une `Exception`, pas une
+  # `StandardError` : les `rescue StandardError` de fastlane (FastlanePty,
+  # pilot) l'avaleraient — c'est le choix de `Timeout` pour la même raison.
+  class EnvoiTestflightPendu < Exception; end # rubocop:disable Lint/InheritException
+
+  # Minutes laissées à UNE tentative d'envoi sur TestFlight. Un envoi tient en
+  # 1 à 3 min (BeautyGo, 17/11/2026 : 107 Mo transférés en 14 s) ; attendre le
+  # traitement d'Apple (`skip_waiting: false`, soo_what) en demande davantage.
+  # `TECHNAS_ENVOI_TESTFLIGHT_MINUTES` l'emporte.
+  def technas_minutes_d_envoi_testflight(skip_waiting)
+    Integer(ENV.fetch('TECHNAS_ENVOI_TESTFLIGHT_MINUTES', (skip_waiting ? 20 : 90).to_s))
+  end
+
+  # 🔴 17/11/2026 — Apple a répondu « Bad Gateway » à altool (BeautyGo, build
+  # client 3618337) ; altool n'a plus rien écrit ni rendu la main, et le job a
+  # tenu le Mac 5 h 50, jusqu'à la limite de 6 h de GitHub : build perdu, et
+  # chaque build iOS suivant en file derrière lui. Chaque tentative est donc
+  # bornée ; une tentative coupée (ses processus tués avec elle) est rejouée.
+  # Une erreur FRANCHE d'Apple ne l'est pas : un build déjà envoyé ne se
+  # renvoie pas, et le message d'origine reste celui qu'on lit.
+  # Test : scripts/test_helper_envoi_testflight.rb.
+  def technas_envoyer_sur_testflight(options, minutes:, tentatives: 2, grace: 30)
+    tentative = 0
+    begin
+      tentative += 1
+      coupee = false
+      technas_borner(minutes * 60, grace: grace, a_la_coupure: -> { coupee = true }) do
+        upload_to_testflight(**options)
+      end
+    rescue StandardError, EnvoiTestflightPendu => e
+      raise unless coupee
+
+      if tentative < tentatives
+        FastlaneCore::UI.important(
+          "Envoi TestFlight sans réponse après #{minutes.round(1)} min (tentative #{tentative}/#{tentatives}) : " \
+          'coupé, on recommence.'
+        )
+        retry
+      end
+      FastlaneCore::UI.user_error!(
+        "Envoi TestFlight sans réponse après #{tentatives} tentatives de #{minutes.round(1)} min : " \
+        "abandonné pour rendre le Mac aux builds suivants. Dernier état : #{e.message}"
+      )
+    end
+  end
+
+  # Exécute le bloc ; au-delà de `secondes`, tue les processus qu'il a lancés
+  # (le PTY de fastlane attend altool dans un `ensure` : sans ça, rien ne rend
+  # la main), puis, après `grace` secondes, interrompt le bloc lui-même (une
+  # attente en Ruby n'a pas d'enfant à tuer).
+  def technas_borner(secondes, grace:, a_la_coupure:)
+    principal = Thread.current
+    verrou = Mutex.new
+    fini = false
+    veilleur = Thread.new do
+      sleep secondes
+      next if verrou.synchronize { fini }
+
+      a_la_coupure.call
+      technas_arreter_les_descendants
+      (grace * 10).to_i.times do
+        break if verrou.synchronize { fini }
+
+        sleep 0.1
+      end
+      verrou.synchronize do
+        principal.raise(EnvoiTestflightPendu, "sans réponse après #{secondes.round} s") unless fini
+      end
+    end
+    yield
+  ensure
+    Thread.handle_interrupt(Exception => :never) do
+      verrou.synchronize { fini = true }
+      veilleur&.kill
+    end
+  end
+
+  # TERM puis, cinq secondes plus tard, KILL à tous les descendants de ce
+  # processus (altool est lancé par un shell, lui-même lancé par fastlane).
+  # Jamais un `pkill altool` : le Mac sert à d'autres produits.
+  def technas_arreter_les_descendants
+    descendants = lambda do
+      enfants = Hash.new { |h, k| h[k] = [] }
+      `ps -Ao pid=,ppid=`.each_line do |ligne|
+        pid, ppid = ligne.split.map(&:to_i)
+        enfants[ppid] << pid
+      end
+      tous = []
+      a_voir = [Process.pid]
+      until a_voir.empty?
+        enfants[a_voir.shift].each do |pid|
+          tous << pid
+          a_voir << pid
+        end
+      end
+      tous
+    end
+    %w[TERM KILL].each_with_index do |signal, i|
+      sleep 5 if i.positive?
+      descendants.call.each do |pid|
+        Process.kill(signal, pid)
+      rescue Errno::ESRCH, Errno::EPERM
+        nil
+      end
+    end
+  end
+
   # extensions: optional list of embedded app-extension targets, e.g.
   #   [{ identifier: 'fr.technas.beautygo.app.ImageNotification', target: 'ImageNotification' }]
   # Each gets: version stamped in <target>/Info.plist, its own Match appstore
@@ -613,18 +720,22 @@ module TechnasIosHelper
       return
     end
 
-    upload_to_testflight(
-      api_key: api_key,
-      skip_waiting_for_build_processing: skip_waiting,
-      notify_external_testers: false,
-      beta_app_review_info: {
-        contact_email: (ENV["APP_STORE_CONTACT_EMAIL"].to_s.strip.empty? ? "contact@technas.fr" : ENV["APP_STORE_CONTACT_EMAIL"].to_s.strip),
-        contact_first_name: (ENV["APP_STORE_CONTACT_FIRST_NAME"].to_s.strip.empty? ? app_name : ENV["APP_STORE_CONTACT_FIRST_NAME"].to_s.strip),
-        contact_last_name: (ENV["APP_STORE_CONTACT_LAST_NAME"].to_s.strip.empty? ? "Team" : ENV["APP_STORE_CONTACT_LAST_NAME"].to_s.strip),
-        contact_phone: (ENV["APP_STORE_CONTACT_PHONE"].to_s.strip.empty? ? "+33 422490105" : ENV["APP_STORE_CONTACT_PHONE"].to_s.strip),
-        notes: (ENV["APP_STORE_REVIEW_NOTES"].to_s.strip.empty? ? "Build automatique pour #{app_name}" : ENV["APP_STORE_REVIEW_NOTES"].to_s.strip)
+    # Borné, jamais `upload_to_testflight` nu : voir technas_envoyer_sur_testflight.
+    technas_envoyer_sur_testflight(
+      {
+        api_key: api_key,
+        skip_waiting_for_build_processing: skip_waiting,
+        notify_external_testers: false,
+        beta_app_review_info: {
+          contact_email: (ENV["APP_STORE_CONTACT_EMAIL"].to_s.strip.empty? ? "contact@technas.fr" : ENV["APP_STORE_CONTACT_EMAIL"].to_s.strip),
+          contact_first_name: (ENV["APP_STORE_CONTACT_FIRST_NAME"].to_s.strip.empty? ? app_name : ENV["APP_STORE_CONTACT_FIRST_NAME"].to_s.strip),
+          contact_last_name: (ENV["APP_STORE_CONTACT_LAST_NAME"].to_s.strip.empty? ? "Team" : ENV["APP_STORE_CONTACT_LAST_NAME"].to_s.strip),
+          contact_phone: (ENV["APP_STORE_CONTACT_PHONE"].to_s.strip.empty? ? "+33 422490105" : ENV["APP_STORE_CONTACT_PHONE"].to_s.strip),
+          notes: (ENV["APP_STORE_REVIEW_NOTES"].to_s.strip.empty? ? "Build automatique pour #{app_name}" : ENV["APP_STORE_REVIEW_NOTES"].to_s.strip)
+        },
+        team_id: ENV["APP_STORE_TEAM_ID"]
       },
-      team_id: ENV["APP_STORE_TEAM_ID"]
+      minutes: technas_minutes_d_envoi_testflight(skip_waiting)
     )
   ensure
     # 🔴 Restaurer la liste de trousseaux QUOI QU'IL ARRIVE — y compris sur le

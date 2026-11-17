@@ -76,6 +76,16 @@ on:
         description: "Ref of technas-workflows to check out for the shared fastlane helper."
         type: string
         default: main
+      timeout_minutes:
+        description: >-
+          Durée maximale du job, en minutes (défaut : 360, celui de GitHub). Un job qui
+          appelle ce workflow ne peut pas poser `timeout-minutes` lui-même : c'est ici.
+          Le 17/11/2026 un envoi TestFlight pendu (BeautyGo, « Bad Gateway » d'Apple) a
+          gardé le Mac 5 h 50, chaque build iOS suivant en file derrière lui. L'envoi est
+          désormais borné dans le helper (technas_envoyer_sur_testflight) ; cette limite
+          reste le second verrou pour tout autre blocage (trousseau, xcodebuild).
+        type: number
+        default: 360
     secrets:
       PACKAGES_PAT:
         required: false
@@ -113,6 +123,7 @@ on:
 jobs:
   build-and-deploy:
     runs-on: ${{ fromJSON(inputs.macos_runner) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
     concurrency:
       group: ios-build-${{ github.repository }}-${{ github.ref }}
       cancel-in-progress: false
