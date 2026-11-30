@@ -141,8 +141,30 @@ jobs:
 
       - name: Install Flutter prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xz-utils
+          # xz is already in the runner image: an Ubuntu mirror outage must not
+          # block a deploy (2026-11-30: apt-get update hung for 58 minutes).
+          if command -v xz >/dev/null 2>&1; then
+            xz --version | head -1
+            exit 0
+          fi
+          # Not there: main mirror, then two fallbacks, each one time-bounded.
+          # Packages are still checked against Ubuntu's signature (Signed-By).
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          for mirror in "" http://fr.archive.ubuntu.com/ubuntu/ http://azure.archive.ubuntu.com/ubuntu/; do
+            if [ -n "$mirror" ]; then
+              [ -f "$sources" ] || break
+              echo "::warning::Ubuntu mirror unreachable, trying $mirror"
+              sudo sed -i -E "s#^URIs: .*#URIs: ${mirror}#" "$sources"
+              sudo rm -rf /var/lib/apt/lists/*
+            fi
+            if sudo timeout --kill-after=10 300 apt-get -o Acquire::http::Timeout=15 -o APT::Update::Error-Mode=any update &&
+              sudo timeout --kill-after=10 300 apt-get -o Acquire::http::Timeout=15 install -y --download-only xz-utils &&
+              sudo apt-get install -y --no-download xz-utils; then
+              exit 0
+            fi
+          done
+          echo "::error::No Ubuntu mirror reachable: nothing was built."
+          exit 1
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
