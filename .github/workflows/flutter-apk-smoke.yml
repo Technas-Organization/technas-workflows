@@ -309,6 +309,9 @@ jobs:
         working-directory: ${{ inputs.app_dir }}/android
         run: docker run --rm -v "$PWD:/a" alpine:3.20 rm -f /a/essai.p12 /a/essai.properties
 
+      - name: Attendre la reprise de l'APK (30 min au plus)
+        run: for i in $(seq 180); do [ -f /tmp/apk-repris ] && exit 0; sleep 10; done; echo "personne ne l'a repris"
+
       - name: Upload build log (ARC Actions logs purge — artifact is reliable)
         if: always()
         # NEVER let the diagnostic-log upload fail the smoke. The artifact is a
