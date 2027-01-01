@@ -110,8 +110,24 @@ on:
           runner ARC 6 h, quatre fois de suite, les autres builds en file derrière.
         type: number
         default: 360
+      signature_d_essai:
+        description: >-
+          Signe l'APK de debug avec la clé d'ESSAI de l'app (secrets ANDROID_ESSAI_KEYSTORE_B64 et
+          ANDROID_ESSAI_MOT_DE_PASSE), pour que son empreinte ne change pas d'un build à l'autre : une clé
+          Firebase limitée à l'app l'exige. Écrit <app_dir>/android/essai.properties, que le Gradle de l'app
+          lit. Jamais une clé de publication. Éteint par défaut.
+        type: boolean
+        default: false
+      essai_alias:
+        description: "Alias de la clé d'essai dans son keystore."
+        type: string
+        default: ''
     secrets:
       PACKAGES_PAT:
+        required: false
+      ANDROID_ESSAI_KEYSTORE_B64:
+        required: false
+      ANDROID_ESSAI_MOT_DE_PASSE:
         required: false
 
 permissions:
@@ -202,6 +218,23 @@ jobs:
         working-directory: ${{ inputs.app_dir }}
         run: cp "${{ inputs.env_copy_from }}" .env
 
+      - name: Poser la clé de signature d'essai
+        if: inputs.signature_d_essai
+        working-directory: ${{ inputs.app_dir }}/android
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_ESSAI_KEYSTORE_B64 }}
+          MOT_DE_PASSE: ${{ secrets.ANDROID_ESSAI_MOT_DE_PASSE }}
+          ALIAS: ${{ inputs.essai_alias }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$MOT_DE_PASSE" ] || [ -z "$ALIAS" ]; then
+            echo "::error::signature_d_essai demande les deux secrets ANDROID_ESSAI_* et essai_alias"
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > essai.p12
+          printf 'alias=%s\nmotDePasse=%s\n' "$ALIAS" "$MOT_DE_PASSE" > essai.properties
+
       - name: Build mobile-builder CI image
         # The Dockerfile does not COPY from the build context, so any context
         # works; use the shared checkout dir.
@@ -270,6 +303,11 @@ jobs:
             -w "/workspace/${{ inputs.app_dir }}" \
             "$MOBILE_BUILDER_IMAGE" \
             bash -lc "set -o pipefail; flutter build apk --debug $abi_flag $define_args 2>&1 | tee /workspace/apk_build.log"
+
+      - name: Retirer la clé de signature d'essai
+        if: always() && inputs.signature_d_essai
+        working-directory: ${{ inputs.app_dir }}/android
+        run: docker run --rm -v "$PWD:/a" alpine:3.20 rm -f /a/essai.p12 /a/essai.properties
 
       - name: Upload build log (ARC Actions logs purge — artifact is reliable)
         if: always()
